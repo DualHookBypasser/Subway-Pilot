@@ -6,41 +6,80 @@ final class Brain {
 
     enum Move { NONE, LEFT, RIGHT, JUMP, ROLL }
 
-    // Tune these if the bot reacts too much or too little.
-    static final float LANE_THREAT = 0.14f;
-    static final float MIN_ADVANTAGE = 0.035f;
-    static final float BLOCKED_CURRENT = 0.29f;
-    static final float BLOCKED_BEST = 0.25f;
+    /** What one screenshot showed. */
+    static final class Frame {
+        /** Screen height (0..1) of the nearest obstacle's base per lane. Bigger is closer, 0 is clear. */
+        final float[] obstacle = new float[3];
+        /** Coarse brightness grid, used to tell whether the game is actually running. */
+        int[] grid;
+    }
+
+    // The band searched for obstacles. It ends above the character's head.
+    private static final float NEAR = 0.53f, FAR = 0.30f, STEP = 0.01f;
+    // Measured from a 1080x2392 recording taken in the center lane.
+    private static final float HORIZON = 0.19f, LANE_SPREAD = 1.05f;
+    // ESTIMATE: how far the camera follows the character into a side lane.
+    private static final float CAMERA_FOLLOW = 0.7f;
+
+    static final float REACT_AT = 0.37f;   // start dodging
+    static final float JUMP_AT = 0.46f;    // no free lane: jump
+    static final float STILL = 0.20f;      // less change than this means countdown, pause or menu
 
     /** 0 = left, 1 = center, 2 = right. A run starts in the center. */
     int lane = 1;
-    final float[] far = new float[3];
-    final float[] near = new float[3];
+    private int[] previous;
 
-    void reset() { lane = 1; }
-
-    float risk(int i) { return far[i] * 0.42f + near[i] * 0.58f; }
-
-    void look(Pixels p, int w, int h) {
-        for (int i = 0; i < 3; i++) {
-            far[i] = score(p, w, h, i, 0.50f, 0.65f);
-            near[i] = score(p, w, h, i, 0.65f, 0.765f);
-        }
+    void reset() {
+        lane = 1;
+        previous = null;
     }
 
-    Move decide() {
-        int safest = 0;
-        for (int i = 1; i < 3; i++) if (risk(i) < risk(safest)) safest = i;
+    static Frame look(Pixels p, int w, int h, int lane) {
+        Frame frame = new Frame();
+        int ground = groundColor(p, w, h);
+        for (int i = 0; i < 3; i++) frame.obstacle[i] = firstObstacle(p, w, h, ground, i, lane);
 
-        float current = risk(lane);
-        int next = lane + Integer.signum(safest - lane);
-        if (next != lane && current > LANE_THREAT && current - risk(next) > MIN_ADVANTAGE) {
-            return next < lane ? Move.LEFT : Move.RIGHT;
+        frame.grid = new int[24 * 24];
+        for (int row = 0; row < 24; row++) {
+            for (int col = 0; col < 24; col++) {
+                int x = (int) (w * (0.05f + 0.90f * col / 23f));
+                int y = (int) (h * (FAR + (NEAR - FAR) * row / 23f));
+                frame.grid[row * 24 + col] = brightness(p.get(x, y));
+            }
         }
-        if (current > BLOCKED_CURRENT && risk(safest) > BLOCKED_BEST) {
-            return near[lane] >= far[lane] ? Move.JUMP : Move.ROLL;
+        return frame;
+    }
+
+    /** Share of the grid that changed since the previous frame. */
+    float motion(Frame frame) {
+        if (previous == null) return 0f;
+        int changed = 0;
+        for (int i = 0; i < frame.grid.length; i++) {
+            if (Math.abs(frame.grid[i] - previous[i]) > 18) changed++;
         }
-        return Move.NONE;
+        return changed / (float) frame.grid.length;
+    }
+
+    Move decide(Frame frame) {
+        float motion = motion(frame);
+        previous = frame.grid;
+        // A swipe during a countdown is ignored by the game and would corrupt the lane count.
+        if (motion < STILL) return Move.NONE;
+
+        float current = frame.obstacle[lane];
+        if (current < REACT_AT) return Move.NONE;
+
+        int best = -1;
+        for (int next = lane - 1; next <= lane + 1; next += 2) {
+            if (next < 0 || next > 2) continue;
+            float there = frame.obstacle[next];
+            if (there < current - 0.03f && there < JUMP_AT
+                    && (best < 0 || there < frame.obstacle[best])) {
+                best = next;
+            }
+        }
+        if (best >= 0) return best < lane ? Move.LEFT : Move.RIGHT;
+        return current >= JUMP_AT ? Move.JUMP : Move.NONE;
     }
 
     /** Call only after Android confirms the gesture was completed. */
@@ -49,40 +88,66 @@ final class Brain {
         if (move == Move.RIGHT) lane = Math.min(2, lane + 1);
     }
 
-    private static float score(Pixels p, int w, int h, int laneIndex, float top, float bottom) {
-        int edges = 0, saturated = 0, count = 0;
-        long sum = 0L, squares = 0L;
-        int y0 = Math.max(2, (int) (h * top));
-        int y1 = Math.min(h - 4, (int) (h * bottom));
-        for (int y = y0; y <= y1; y += 5) {
-            float progress = Math.max(0f, Math.min(1f, (y / (float) h - 0.46f) / 0.31f));
-            float spread = 0.095f + 0.155f * progress;
-            float center = 0.5f + (laneIndex - 1) * spread;
-            int cx = (int) (w * center);
-            int half = Math.max(8, (int) (w * (0.052f + 0.020f * progress)));
-            for (int x = Math.max(2, cx - half); x <= Math.min(w - 4, cx + half); x += 5) {
-                int c = p.get(x, y);
-                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
-                int lum = luminance(c);
-                int max = Math.max(r, Math.max(g, b));
-                int min = Math.min(r, Math.min(g, b));
-                int saturation = max == 0 ? 0 : (max - min) * 100 / max;
-                if (Math.abs(lum - luminance(p.get(x + 3, y)))
-                        + Math.abs(lum - luminance(p.get(x, y + 3))) > 58) edges++;
-                if (saturation > 42 && max > 70) saturated++;
-                sum += lum;
-                squares += (long) lum * lum;
-                count++;
-            }
-        }
-        if (count == 0) return 0f;
-        float mean = sum / (float) count;
-        float variance = Math.max(0f, squares / (float) count - mean * mean);
-        float deviation = Math.min(1f, (float) Math.sqrt(variance) / 75f);
-        return 0.46f * edges / count + 0.24f * saturated / count + 0.30f * deviation;
+    /** Horizontal position (0..1) of a lane at screen height y, seen from the player's lane. */
+    static float laneX(int target, int playerLane, float y) {
+        float middle = 0.475f - 0.15f * (0.50f - y);
+        float offset = (target - 1) - CAMERA_FOLLOW * (playerLane - 1);
+        return middle + offset * LANE_SPREAD * (y - HORIZON);
     }
 
-    private static int luminance(int c) {
+    private static float firstObstacle(Pixels p, int w, int h, int ground, int target, int playerLane) {
+        int run = 0;
+        float base = 0f;
+        for (float y = NEAR; y >= FAR; y -= STEP) {
+            float center = laneX(target, playerLane, y);
+            float half = 0.20f * LANE_SPREAD * (y - HORIZON);
+            int blocked = 0, total = 0;
+            for (int k = -4; k <= 4; k++) {
+                int x = (int) (w * (center + half * k / 4f));
+                if (x < 0 || x >= w) continue;
+                total++;
+                if (!isGround(p.get(x, (int) (h * y)), ground)) blocked++;
+            }
+            if (total >= 5 && blocked > total * 0.6f) {
+                if (run++ == 0) base = y;
+                // Require some height so that flat things like sleepers are skipped.
+                if (run >= 4) return base;
+            } else {
+                run = 0;
+            }
+        }
+        return 0f;
+    }
+
+    /** Most common color on the track in front of and beside the player. */
+    private static int groundColor(Pixels p, int w, int h) {
+        int[] count = new int[512];
+        long[] red = new long[512], green = new long[512], blue = new long[512];
+        for (int y = (int) (h * 0.45f); y < (int) (h * 0.85f); y += 12) {
+            for (int x = (int) (w * 0.20f); x < (int) (w * 0.75f); x += 12) {
+                int c = p.get(x, y);
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                int bin = (r >> 5) << 6 | (g >> 5) << 3 | (b >> 5);
+                count[bin]++;
+                red[bin] += r;
+                green[bin] += g;
+                blue[bin] += b;
+            }
+        }
+        int top = 0;
+        for (int i = 1; i < 512; i++) if (count[i] > count[top]) top = i;
+        int n = Math.max(1, count[top]);
+        return (int) (red[top] / n) << 16 | (int) (green[top] / n) << 8 | (int) (blue[top] / n);
+    }
+
+    private static boolean isGround(int c, int ground) {
+        int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+        if (r > 190 && g > 110 && b < 120) return true; // coins are not obstacles
+        return Math.abs(r - ((ground >> 16) & 255)) + Math.abs(g - ((ground >> 8) & 255))
+                + Math.abs(b - (ground & 255)) < 100;
+    }
+
+    private static int brightness(int c) {
         return (((c >> 16) & 255) * 30 + ((c >> 8) & 255) * 59 + (c & 255) * 11) / 100;
     }
 }

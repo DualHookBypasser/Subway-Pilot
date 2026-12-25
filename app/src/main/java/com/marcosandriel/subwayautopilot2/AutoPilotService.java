@@ -120,10 +120,11 @@ public class AutoPilotService extends AccessibilityService {
     private void capture() {
         busy = true;
         final int mySession = session;
+        final int lane = brain.lane;
         try {
             takeScreenshot(Display.DEFAULT_DISPLAY, worker, new TakeScreenshotCallback() {
                 @Override public void onSuccess(ScreenshotResult result) {
-                    read(result, mySession);
+                    read(result, mySession, lane);
                 }
 
                 @Override public void onFailure(int errorCode) {
@@ -136,7 +137,7 @@ public class AutoPilotService extends AccessibilityService {
     }
 
     /** Runs on the worker thread. */
-    private void read(ScreenshotResult result, int mySession) {
+    private void read(ScreenshotResult result, int mySession, int lane) {
         Bitmap hardware = null, copy = null;
         try {
             hardware = Bitmap.wrapHardwareBuffer(result.getHardwareBuffer(), result.getColorSpace());
@@ -147,8 +148,7 @@ public class AutoPilotService extends AccessibilityService {
             }
             final Bitmap image = copy;
             final int w = image.getWidth(), h = image.getHeight();
-            final Brain seen = new Brain();
-            seen.look(image::getPixel, w, h);
+            final Brain.Frame seen = Brain.look(image::getPixel, w, h, lane);
             handler.post(() -> act(seen, w, h, mySession));
         } catch (RuntimeException error) {
             handler.post(() -> fail("Could not read screen: " + error));
@@ -165,16 +165,15 @@ public class AutoPilotService extends AccessibilityService {
         setStatus(message);
     }
 
-    private void act(Brain seen, int w, int h, int mySession) {
+    private void act(Brain.Frame seen, int w, int h, int mySession) {
         busy = false;
         // STOP may have been tapped, or the game closed, while the frame was processing.
         if (!running || mySession != session || !gameInFront()) return;
 
-        System.arraycopy(seen.far, 0, brain.far, 0, 3);
-        System.arraycopy(seen.near, 0, brain.near, 0, 3);
-        Brain.Move move = brain.decide();
-        String line = String.format(Locale.US, "lane=%d risk L/C/R=%.2f %.2f %.2f -> %s",
-                brain.lane, brain.risk(0), brain.risk(1), brain.risk(2), move);
+        float motion = brain.motion(seen);
+        Brain.Move move = brain.decide(seen);
+        String line = String.format(Locale.US, "lane=%d near L/C/R=%.2f %.2f %.2f move=%.2f -> %s",
+                brain.lane, seen.obstacle[0], seen.obstacle[1], seen.obstacle[2], motion, move);
         PilotLog.add(this, line);
         setStatus(line);
         if (move != Brain.Move.NONE) swipe(move, w, h);
