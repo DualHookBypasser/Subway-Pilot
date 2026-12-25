@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Subway Auto Pilot</string>
+    <string name="service_description">Reads the screen while Subway Surfers is open, sends swipe gestures, and shows a START/STOP overlay.</string>
+</resources>
